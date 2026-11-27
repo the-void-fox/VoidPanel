@@ -1,0 +1,27 @@
+[package]
+name = "voidpanel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.45", features = ["unstable-locales"] }
+clap = { version = "4.6.10", features = ["derive"] }
+cosmic-text = "0.19.0"
+ctrlc = { version = "3.5.3", features = ["termination"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"], optional = true }
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"], optional = true }
+hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "windows-native"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+rfd = { version = "0.18.0", optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+zbus = "5"
+
+[features]
+default = ["gui"]
+# Редактор `voidpanel gui`. Без него — только демон и CLI (никакой графики при сборке).
+gui = ["dep:eframe", "dep:egui", "dep:rfd"]
+egui = ["dep:egui"]

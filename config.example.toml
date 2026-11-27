@@ -1,0 +1,143 @@
+# VoidPanel — пример конфига.
+# Положи в ~/.config/voidpanel/config.toml (или запусти с `-c путь`).
+# Всё то же мышкой, с живым превью:    voidpanel gui  (сохраняет в ~/.config/voidpanel/config.toml)
+# Посмотреть, как выйдет, без панели:  voidpanel preview
+# Применить к работающему демону:      voidpanel reload (демон и сам замечает правку файла)
+#
+# Места на панели:
+#    key.0  key.1  key.2  key.3  key.4    │ side.0
+#    key.5  key.6  key.7  key.8  key.9    │ side.1
+#    key.10 key.11 key.12 key.13 key.14   │ side.2
+#
+# Плитка ([page.ИМЯ.key.N] или [page.ИМЯ.side.N]):
+#   image      PNG / JPEG / GIF / WebP; анимации проигрываются.
+#              Обрезается до квадрата по центру: 85×85 на кнопке, 80×80 на экранчике.
+#              Пути: абсолютные, с `~/`, или относительно папки этого файла.
+#   icon       значок: эмодзи или символ, рисуется крупно, как картинка (монохромные — цветом темы).
+#   text       текст по центру; вместе с image или icon — подпись внизу.
+#   size       размер шрифта в px (по умолчанию — самый крупный, что влезает).
+#   background, foreground   цвета плитки поверх темы.
+#   command    по нажатию: команда для `sh -c`.
+#   page       по нажатию: перейти на страницу.
+# Экранчик не нажимается, command/page там запрещены.
+#
+# Виджет — живое значение на плитке:
+#   widget     clock | cpu | ram | temp | gpu | command
+#   text       шаблон: {value}, {value:.1} (знаков после запятой); у ram ещё {used} и {total} (ГБ).
+#              По умолчанию: «CPU\n{value}%», «{value}°» и т. п. Пустой text = "" — без текста.
+#   format     clock: формат strftime, по умолчанию "%H:%M" (%a — день недели, %d %b — дата).
+#   sensor     temp: датчик hwmon — "coretemp", "amdgpu", "nvme", "amdgpu/junction"…
+#   run        command: команда, чей вывод показывать (если он начинается с числа — работают условия и полоса).
+#   interval   как часто обновлять, в секундах.
+#   bar, max   полоса внизу: значение от 0 до max (по умолчанию 100).
+#
+# Условия [[...when]] — проверяются по порядку, первое подошедшее меняет вид плитки:
+#   from = 70            значение ≥ 70
+#   to = 40              значение < 40
+#   from = "22:00", to = "06:00"   у часов — время; from > to значит «через полночь»
+#   equals = "Playing"   текст (или число) совпадает
+#   без условий          подходит всегда — удобно последним, как «иначе»
+#   Меняют: image, icon, text, size, background, foreground.
+#
+# Растяжка [[page.ИМЯ.span]] — текст на несколько мест, шрифт у всех общий:
+#   keys = [6, 7, 8]  (или side = [0, 1, 2])  места по порядку
+#   text = "a b c"    части через пробел — по местам; список строк — кадры анимации
+#   delays = [4, 0.15]  секунды на кадр (одно число — для всех)
+#   size, background, foreground, command, page — как у плитки
+#
+# Сон [sleep] — своя страница, пока панелью и ПК не пользуются:
+#   page        какую страницу показывать
+#   after       через сколько секунд бездействия засыпать (без него — только командой
+#               и при уходе ПК в сон). Бездействие — это когда не трогали ни панель,
+#               ни мышь с клавиатурой (Wayland: Hyprland, Sway, niri…; без Wayland — только панель).
+#   brightness  яркость во сне
+#   respect_inhibitors = true   не засыпать, пока приложения запрещают бездействие
+#               (видео, звонок в Discord). По умолчанию запреты не мешают: они для монитора.
+#   Перед уходом ПК в сон панель успевает нарисовать эту страницу.
+#   Будит: любое нажатие (команда кнопки при этом не срабатывает), возвращение к ПК,
+#   выход ПК из сна, `voidpanel wake` или выбор страницы. Усыпить вручную — `voidpanel sleep`
+#   (такой сон снимает только нажатие или `voidpanel wake`).
+
+brightness = 80        # 0..100
+start_page = "main"
+# locale = "ru_RU"     # язык дней и месяцев у часов; по умолчанию — из LC_TIME
+
+[sleep]
+page = "sleep"
+after = 300
+brightness = 30
+
+[theme]
+background = "#11111b"
+foreground = "#cdd6f4"
+accent = "#a6e3a1"     # цвет полос у виджетов
+# font = "JetBrains Mono"   # недостающие символы возьмутся из других шрифтов
+
+# ── Главная ──────────────────────────────────────────────────────────────
+
+[page.main.key.0]
+image = "icons/terminal.png"
+text = "Терминал"
+command = "ghostty"
+
+[page.main.key.1]
+image = "~/Картинки/cat.gif"
+command = "notify-send 'VoidPanel' 'Мяу'"
+
+[page.main.key.2]
+icon = "⏯"
+text = "Плеер"
+command = "playerctl play-pause"
+
+[page.main.key.4]
+text = "Ещё →"
+page = "more"
+background = "#313244"
+
+# Экранчик: часы, загрузка процессора и температура с условиями.
+[page.main.side.0]
+widget = "clock"
+[[page.main.side.0.when]]
+from = "22:00"
+to = "06:00"
+text = "🌙\n{value}"
+background = "#1e1e5a"
+
+[page.main.side.1]
+widget = "cpu"
+bar = true
+
+[page.main.side.2]
+widget = "temp"
+[[page.main.side.2.when]]
+from = 80
+text = "🔥\n{value}°"
+background = "#5a1e1e"
+[[page.main.side.2.when]]
+from = 60
+image = "~/Картинки/warm.gif"   # своя картинка под значение
+text = "{value}°"
+
+[page.main.key.9]
+widget = "command"
+run = "playerctl status"
+interval = 2
+text = "⏸"
+command = "playerctl play-pause"
+[[page.main.key.9.when]]
+equals = "Playing"
+text = "▶"
+
+# ── Вторая страница ──────────────────────────────────────────────────────
+
+[page.more.key.4]
+text = "← Назад"
+page = "main"
+background = "#313244"
+
+# ── Сон: котик на весь средний ряд, моргает раз в 4 секунды ─────────────
+
+[[page.sleep.span]]
+keys = [5, 6, 7, 8, 9]
+text = ["≽ ^• ⩊ •^ ≼", "≽ ^- ⩊ -^ ≼"]
+delays = [4, 0.15]
