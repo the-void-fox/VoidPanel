@@ -74,6 +74,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Драйвер и редактор стрим-панели Mad Dog GK150K (Mirabox HSV293S) для Linux";
+    license = lib.licenses.gpl3Plus;
     mainProgram = "voidpanel";
     platforms = lib.platforms.linux;
   };
