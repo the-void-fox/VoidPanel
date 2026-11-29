@@ -354,7 +354,7 @@ mod tests {
     fn reading(v: f64) -> Reading {
         Reading {
             number: Some(v),
-            vars: vec![("value", Var::Num(v, 0)), ("used", Var::Num(3.14159, 1))],
+            vars: vec![("value", Var::Num(v, 0)), ("used", Var::Num(3.12345, 1))],
         }
     }
 

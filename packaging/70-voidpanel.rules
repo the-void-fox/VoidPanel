@@ -1,0 +1,5 @@
+# Mad Dog GK150K (Mirabox HSV293S): доступ к панели залогиненному пользователю.
+#   sudo install -Dm644 70-voidpanel.rules /etc/udev/rules.d/70-voidpanel.rules
+#   sudo udevadm control --reload && sudo udevadm trigger
+# Номер 70 важен: метку uaccess обрабатывает 73-seat-late.rules, правило должно идти раньше.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c00", ATTRS{idProduct}=="1000", TAG+="uaccess"

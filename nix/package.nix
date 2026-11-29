@@ -41,8 +41,9 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../src
-      # Пример конфига — его читает тест сериализации.
+      # Пример конфига и скрипта — их читают тесты.
       ../config.example.toml
+      ../examples
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;

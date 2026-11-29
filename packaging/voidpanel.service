@@ -1,0 +1,18 @@
+# Пользовательский сервис VoidPanel (без NixOS):
+#   install -Dm644 voidpanel.service ~/.config/systemd/user/voidpanel.service
+#   systemctl --user enable --now voidpanel
+[Unit]
+Description=VoidPanel — стрим-панель Mad Dog GK150K
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/voidpanel run
+ExecReload=%h/.local/bin/voidpanel reload
+Restart=on-failure
+RestartSec=3
+# Программы, запущенные с кнопок, переживут перезапуск сервиса.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

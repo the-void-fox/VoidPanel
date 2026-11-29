@@ -13,14 +13,15 @@ use std::{
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 use crate::{
-    config::Config,
+    config::{Config, Place},
     pages::{self, Layout},
     text::TextRenderer,
     widgets::Sensors,
 };
 
 /// Пауза после последней правки перед перерисовкой: не рисовать на каждую букву.
-const DEBOUNCE: Duration = Duration::from_millis(120);
+/// Сборка с кэшем картинок занимает десятки миллисекунд, так что пауза короткая.
+const DEBOUNCE: Duration = Duration::from_millis(40);
 /// Как часто обновлять значения виджетов в превью.
 const LIVE_REFRESH: Duration = Duration::from_secs(2);
 
@@ -30,9 +31,31 @@ struct Job {
     base: PathBuf,
 }
 
+/// Кадры каждого места каждой страницы: `(имя, [место][кадр])`.
+type Pages = Vec<(String, Vec<Vec<(ColorImage, Duration)>>)>;
+
 struct Rendered {
     generation: u64,
-    result: Result<Vec<(String, Vec<Vec<(ColorImage, Duration)>>)>, String>,
+    result: Result<Pages, Problem>,
+}
+
+/// Почему превью не собралось: текст и, если известно, место в конфиге.
+#[derive(Clone, Debug)]
+pub struct Problem {
+    /// Полностью, с местом: «[page.main.key.3]: …».
+    pub text: String,
+    /// Без места — для подсказки рядом с самой плиткой.
+    pub detail: String,
+    pub place: Option<Place>,
+}
+
+impl Problem {
+    fn from(e: &anyhow::Error) -> Self {
+        let place = e.downcast_ref::<Place>().cloned();
+        let skip = usize::from(place.is_some());
+        let detail = e.chain().skip(skip).map(|c| c.to_string()).collect::<Vec<_>>().join(": ");
+        Self { text: format!("{e:#}"), detail, place }
+    }
 }
 
 pub struct Slot {
@@ -48,9 +71,11 @@ pub struct Preview {
     sent: String,
     sent_at: Instant,
     pending: Option<(Config, String, Instant)>,
+    /// Какую сборку показываем сейчас.
+    received: u64,
     pages: HashMap<String, Vec<Slot>>,
     /// Ошибка последней сборки (неполный или неверный конфиг).
-    pub error: Option<String>,
+    pub error: Option<Problem>,
     clock: Instant,
     /// Откуда считать относительные пути картинок (папка своего конфига).
     base: PathBuf,
@@ -69,6 +94,7 @@ impl Preview {
             sent: String::new(),
             sent_at: Instant::now(),
             pending: None,
+            received: 0,
             pages: HashMap::new(),
             error: None,
             clock: Instant::now(),
@@ -106,6 +132,7 @@ impl Preview {
             if r.generation != self.generation {
                 continue;
             }
+            self.received = r.generation;
             match r.result {
                 Err(e) => self.error = Some(e),
                 Ok(pages) => {
@@ -136,6 +163,11 @@ impl Preview {
         }
     }
 
+    /// Превью показывает последнюю правку: ничего не ждёт отрисовки.
+    pub fn settled(&self) -> bool {
+        self.pending.is_none() && self.received == self.generation
+    }
+
     /// Текущий кадр места `slot` страницы `page` и сколько ему ещё показываться.
     pub fn frame(&self, page: &str, slot: usize) -> Option<(&TextureHandle, Option<Duration>)> {
         let s = self.pages.get(page)?.get(slot)?;
@@ -162,6 +194,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 type CommandCache = HashMap<String, (Instant, Result<String, String>)>;
 
 fn worker(jobs: Receiver<Job>, results: Sender<Rendered>, ctx: egui::Context) {
+    // Превью пересобирается на каждую правку — картинки пусть читаются один раз.
+    crate::media::enable_cache();
     let mut text = TextRenderer::new();
     let mut sensors = Sensors::new();
     let mut cache = CommandCache::new();
@@ -170,7 +204,7 @@ fn worker(jobs: Receiver<Job>, results: Sender<Rendered>, ctx: egui::Context) {
         while let Ok(newer) = jobs.try_recv() {
             job = newer;
         }
-        let result = render(&job, &mut text, &mut sensors, &mut cache).map_err(|e| format!("{e:#}"));
+        let result = render(&job, &mut text, &mut sensors, &mut cache).map_err(|e| Problem::from(&e));
         if results.send(Rendered { generation: job.generation, result }).is_err() {
             return;
         }
@@ -178,13 +212,7 @@ fn worker(jobs: Receiver<Job>, results: Sender<Rendered>, ctx: egui::Context) {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn render(
-    job: &Job,
-    text: &mut TextRenderer,
-    sensors: &mut Sensors,
-    cache: &mut CommandCache,
-) -> anyhow::Result<Vec<(String, Vec<Vec<(ColorImage, Duration)>>)>> {
+fn render(job: &Job, text: &mut TextRenderer, sensors: &mut Sensors, cache: &mut CommandCache) -> anyhow::Result<Pages> {
     let config = job.config.validated(&job.base)?;
     let layout = Layout::build(&config, text)?;
     let mut run = |cmd: &str, timeout: Duration| {

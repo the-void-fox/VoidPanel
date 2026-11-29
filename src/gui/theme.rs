@@ -61,9 +61,29 @@ pub mod icon {
     pub const MOON: &str = "\u{F0594}"; // nf-md-weather_night
     pub const SAVE: &str = "\u{F0193}"; // nf-md-content_save
     pub const UNDO: &str = "\u{F054C}"; // nf-md-undo
-    pub const REFRESH: &str = "\u{F0450}"; // nf-md-refresh
     pub const INFO: &str = "\u{F02FC}"; // nf-md-information
     pub const ALERT: &str = "\u{F0026}"; // nf-md-alert
+    pub const COPY: &str = "\u{F018F}"; // nf-md-content_copy
+    pub const PASTE: &str = "\u{F0192}"; // nf-md-content_paste
+    pub const DUPLICATE: &str = "\u{F0191}"; // nf-md-content_duplicate
+    pub const PLAY: &str = "\u{F040A}"; // nf-md-play
+    pub const GOTO: &str = "\u{F0054}"; // nf-md-arrow_right
+    pub const MERGE: &str = "\u{F09A6}"; // nf-md-table_merge_cells
+    pub const SPLIT: &str = "\u{F09A7}"; // nf-md-table_split_cell
+    pub const REDO: &str = "\u{F044E}"; // nf-md-redo
+    pub const RENAME: &str = "\u{F03EB}"; // nf-md-pencil
+    pub const STAR_OUTLINE: &str = "\u{F04D2}"; // nf-md-star_outline
+    pub const FOLDER_OPEN: &str = "\u{F0770}"; // nf-md-folder_open
+    pub const CHEVRON_RIGHT: &str = "\u{F0142}"; // nf-md-chevron_right
+    pub const CHEVRON_DOWN: &str = "\u{F0140}"; // nf-md-chevron_down
+    pub const DRIVE: &str = "\u{F02CA}"; // nf-md-harddisk
+    pub const IMAGE: &str = "\u{F02E9}"; // nf-md-image
+    pub const HOME: &str = "\u{F02DC}"; // nf-md-home
+    pub const PICTURES: &str = "\u{F024F}"; // nf-md-folder_image
+    pub const DOWNLOADS: &str = "\u{F01DA}"; // nf-md-download
+    pub const DOCUMENTS: &str = "\u{F0219}"; // nf-md-file_document
+    pub const DESKTOP: &str = "\u{F0379}"; // nf-md-monitor
+    pub const CODE: &str = "\u{F0169}"; // nf-md-code_braces
 }
 
 fn stroke(width: f32, color: Color32) -> Stroke {
@@ -251,6 +271,18 @@ pub fn primary_button(text: impl Into<String>) -> egui::Button<'static> {
         .stroke(Stroke::NONE)
 }
 
+/// Кнопка-значок с подсказкой (у неактивной подсказка тоже видна — объясняет, почему).
+pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, tip: &str) -> egui::Response {
+    let button = egui::Button::new(RichText::new(icon).size(15.0)).min_size(Vec2::new(30.0, 26.0));
+    let r = ui.add_enabled(enabled, button);
+    if enabled { r.on_hover_text(tip) } else { r.on_disabled_hover_text(tip) }
+}
+
+/// Кнопка опасного действия: красная.
+pub fn danger_button(text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.into()).color(BG).font(FontId::new(14.0, semibold()))).fill(ERR).stroke(Stroke::NONE)
+}
+
 /// Пункт бокового меню: значок и подпись; выбранный — светлый фон и белая полоска слева.
 pub fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> egui::Response {
     let size = Vec2::new(ui.available_width(), 34.0);
@@ -289,6 +321,32 @@ pub fn notice(ui: &mut egui::Ui, color: Color32, icon: &str, text: &str) {
                 ui.add(egui::Label::new(RichText::new(text).size(12.5).color(TEXT)).wrap());
             });
         });
+}
+
+/// Плашка с кнопкой справа (например, «Показать»). Возвращает, нажата ли кнопка.
+pub fn notice_action(ui: &mut egui::Ui, color: Color32, icon: &str, text: &str, action: &str) -> bool {
+    let mut clicked = false;
+    egui::Frame::NONE
+        .fill(color.gamma_multiply(0.07))
+        .stroke(stroke(1.0, color.gamma_multiply(0.28)))
+        .corner_radius(CornerRadius::same(R_WIDGET))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(icon).color(color));
+                let button_w = 110.0;
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - button_w).max(80.0));
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(TEXT)).wrap());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    clicked = ui.button(action).clicked();
+                });
+            });
+        });
+    clicked
 }
 
 /// «Таблетка» со статусом: точка и подпись.

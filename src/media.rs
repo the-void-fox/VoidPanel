@@ -1,7 +1,17 @@
 //! Картинки: загрузка (в том числе GIF / анимированный WebP — сразу по кадрам),
 //! вписывание в плитку, наложение с прозрачностью и JPEG под матрицу панели.
 
-use std::{fs::File, io::BufReader, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::BufReader,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context, Result};
 use image::{
@@ -46,9 +56,121 @@ pub fn decode(path: &Path) -> Result<Vec<(RgbaImage, Duration)>> {
         .collect())
 }
 
+/// Распакованные картинки по кадрам — общие, чтобы не копировать большие GIF.
+pub type Frames = Arc<Vec<(RgbaImage, Duration)>>;
+
+/// Больше этого по короткой стороне исходник не нужен даже при заметном увеличении
+/// (плитка — 85 точек), а уменьшенный быстрее вписывать.
+const CACHE_SIDE: u32 = 512;
+/// Сколько картинок держать в кэше.
+const CACHE_ENTRIES: usize = 64;
+
+static CACHE_ON: AtomicBool = AtomicBool::new(false);
+
+struct Cached {
+    stamp: (SystemTime, u64),
+    frames: Frames,
+    used: u64,
+}
+
+static CACHE: LazyLock<Mutex<(u64, HashMap<PathBuf, Cached>)>> = LazyLock::new(|| Mutex::new((0, HashMap::new())));
+
+/// Включить кэш распакованных картинок. Редактору он нужен: превью пересобирается на
+/// каждую правку, и читать и распаковывать файлы заново — долго. Демону — нет:
+/// он собирает раскладку редко, а память лучше не держать.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn enable_cache() {
+    CACHE_ON.store(true, Ordering::Relaxed);
+}
+
+/// Как `decode`, но через кэш, если он включён: файл читается заново, только если
+/// поменялся. Огромные кадры заранее уменьшаются до `CACHE_SIDE` по короткой стороне.
+pub fn decode_shared(path: &Path) -> Result<Frames> {
+    if !CACHE_ON.load(Ordering::Relaxed) {
+        return Ok(Arc::new(decode(path)?));
+    }
+    let meta = std::fs::metadata(path).with_context(|| format!("{}", path.display()))?;
+    let stamp = (meta.modified()?, meta.len());
+    {
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let (clock, map) = &mut *guard;
+        *clock += 1;
+        if let Some(c) = map.get_mut(path).filter(|c| c.stamp == stamp) {
+            c.used = *clock;
+            return Ok(c.frames.clone());
+        }
+    }
+    let frames: Frames = Arc::new(decode(path)?.into_iter().map(|(img, d)| (shrink(img, CACHE_SIDE), d)).collect());
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (clock, map) = &mut *guard;
+    if map.len() >= CACHE_ENTRIES
+        && let Some(oldest) = map.iter().min_by_key(|(_, c)| c.used).map(|(p, _)| p.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(path.to_path_buf(), Cached { stamp, frames: frames.clone(), used: *clock });
+    Ok(frames)
+}
+
+/// Уменьшает, если короткая сторона больше `side`.
+fn shrink(img: RgbaImage, side: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let short = w.min(h);
+    if short <= side {
+        return img;
+    }
+    let k = side as f32 / short as f32;
+    imageops::resize(&img, ((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1), FilterType::Triangle)
+}
+
 /// Квадрат стороной `size`: масштаб с обрезкой лишнего по центру.
 pub fn fit(img: RgbaImage, size: u32) -> RgbaImage {
     DynamicImage::ImageRgba8(img).resize_to_fill(size, size, FilterType::CatmullRom).into_rgba8()
+}
+
+/// Как `fit`, но с масштабом и сдвигом: `zoom` 1 — заполнить квадрат (как `fit`),
+/// меньше — картинка целиком меньше, по краям прозрачно; `offset` — сдвиг в пикселях плитки.
+pub fn place(img: &RgbaImage, size: u32, zoom: f32, offset: [f32; 2]) -> RgbaImage {
+    if zoom == 1.0 && offset == [0.0, 0.0] {
+        return fit(img.clone(), size);
+    }
+    let (w, h) = img.dimensions();
+    let scale = size as f32 / w.min(h).max(1) as f32 * zoom;
+    let (sw, sh) = (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1));
+    let scaled = imageops::resize(img, sw, sh, FilterType::CatmullRom);
+    let x = ((size as f32 - sw as f32) / 2.0 + offset[0]).round() as i64;
+    let y = ((size as f32 - sh as f32) / 2.0 + offset[1]).round() as i64;
+    let mut canvas = RgbaImage::new(size, size);
+    imageops::replace(&mut canvas, &scaled, x, y);
+    canvas
+}
+
+/// Яркость для глаза, 0..=1.
+fn luma(c: [u8; 3]) -> f32 {
+    (0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])) / 255.0
+}
+
+/// Похоже на значок: заметная часть картинки прозрачна.
+pub fn looks_like_icon(img: &RgbaImage) -> bool {
+    let transparent = img.pixels().filter(|p| p[3] < 128).count();
+    transparent * 20 > img.pixels().len()
+}
+
+/// Перекраска в цвета плитки. `tint` — силуэт цветом `fg` с прежней прозрачностью;
+/// иначе тона: тёмное — более тёмным из `bg`/`fg`, светлое — более светлым.
+pub fn recolor(img: &RgbaImage, tint: bool, bg: Rgb<u8>, fg: Rgb<u8>) -> RgbaImage {
+    let (dark, light) = if luma(bg.0) <= luma(fg.0) { (bg.0, fg.0) } else { (fg.0, bg.0) };
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let color = if tint {
+            fg.0
+        } else {
+            let l = luma([p[0], p[1], p[2]]);
+            std::array::from_fn(|i| (f32::from(dark[i]) + (f32::from(light[i]) - f32::from(dark[i])) * l).round() as u8)
+        };
+        p.0 = [color[0], color[1], color[2], p[3]];
+    }
+    out
 }
 
 /// Однотонная плитка.
@@ -213,5 +335,35 @@ mod tests {
     #[test]
     fn merge_repeats_all_same_is_single_frame() {
         assert_eq!(merge_repeats(vec![f(7, 10), f(7, 10), f(7, 10)], true).len(), 1);
+    }
+
+    #[test]
+    fn place_scales_and_moves() {
+        // Белый квадрат 10×10 на плитке 20: zoom 0.5 — квадрат 10×10 по центру, вокруг прозрачно.
+        let img = RgbaImage::from_pixel(10, 10, image::Rgba([255, 255, 255, 255]));
+        let out = place(&img, 20, 0.5, [0.0, 0.0]);
+        assert_eq!(out.get_pixel(10, 10)[3], 255);
+        assert_eq!(out.get_pixel(2, 2)[3], 0);
+        // Сдвиг вправо на 5: левый край картинки — на x = 10.
+        let moved = place(&img, 20, 0.5, [5.0, 0.0]);
+        assert_eq!(moved.get_pixel(9, 10)[3], 0);
+        assert_eq!(moved.get_pixel(10, 10)[3], 255);
+    }
+
+    #[test]
+    fn recolor_modes() {
+        let mut img = RgbaImage::from_pixel(2, 1, image::Rgba([0, 0, 0, 255]));
+        img.put_pixel(1, 0, image::Rgba([255, 255, 255, 40]));
+        let (bg, fg) = (Rgb([10, 10, 30]), Rgb([200, 220, 255]));
+        let duo = recolor(&img, false, bg, fg);
+        assert_eq!(duo.get_pixel(0, 0).0, [10, 10, 30, 255]);
+        assert_eq!(duo.get_pixel(1, 0).0, [200, 220, 255, 40]);
+        // На светлой теме тёмное — тёмным цветом (текстом), светлое — фоном.
+        let light = recolor(&img, false, fg, bg);
+        assert_eq!(light.get_pixel(0, 0).0, [10, 10, 30, 255]);
+        let tint = recolor(&img, true, bg, fg);
+        assert_eq!(tint.get_pixel(0, 0).0, [200, 220, 255, 255]);
+        assert_eq!(tint.get_pixel(1, 0).0, [200, 220, 255, 40]);
+        assert!(looks_like_icon(&img));
     }
 }

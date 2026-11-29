@@ -9,7 +9,7 @@ use chrono::Locale;
 use image::{Rgb, RgbImage, RgbaImage};
 
 use crate::{
-    config::{Config, RuleConfig, SpanConfig, Theme, TileConfig, WidgetKind},
+    config::{Config, Recolor, RuleConfig, SpanConfig, Theme, TileConfig, WidgetKind},
     media::{self, Frame},
     panel::{SLOTS, Target},
     text::{Rect, TextRenderer, TextStyle},
@@ -85,6 +85,8 @@ pub struct Layout {
     pub pages: Vec<Page>,
     pub start: usize,
     pub sleep: Option<SleepSpec>,
+    /// Оформление — для того, что скрипты рисуют на лету.
+    pub theme: Theme,
 }
 
 pub struct SleepSpec {
@@ -94,10 +96,42 @@ pub struct SleepSpec {
     pub respect_inhibitors: bool,
 }
 
+/// Картинка, уже вписанная в плитку (по кадрам).
+struct Img {
+    frames: Vec<(RgbaImage, Duration)>,
+    /// В исходнике заметная прозрачность — значок, а не фото (для `recolor = "auto"`).
+    icon: bool,
+}
+
+/// Как картинка ложится на плитку — общее для картинки плитки и картинок её условий.
+#[derive(Clone, Copy)]
+struct Placement {
+    zoom: f32,
+    offset: [f32; 2],
+    recolor: Option<Recolor>,
+}
+
+impl Placement {
+    fn of(tc: &TileConfig) -> Self {
+        Self { zoom: tc.zoom.unwrap_or(1.0), offset: tc.offset.unwrap_or([0.0, 0.0]), recolor: tc.recolor }
+    }
+
+    /// Перекрашивать ли и как: `Some(true)` — силуэт, `Some(false)` — тона.
+    fn recolor_for(&self, image: Option<&Img>) -> Option<bool> {
+        match self.recolor? {
+            Recolor::Tint => Some(true),
+            Recolor::Duotone => Some(false),
+            Recolor::Auto => image.map(|i| i.icon),
+        }
+    }
+}
+
 /// Вид плитки, где всё уже известно: картинка вписана, цвета выбраны.
 #[derive(Clone)]
 struct Style {
-    image: Option<Arc<Vec<(RgbaImage, Duration)>>>,
+    image: Option<Arc<Img>>,
+    /// Перекрасить картинку в цвета плитки: `Some(true)` — силуэт, `Some(false)` — тона.
+    recolor: Option<bool>,
     icon: Option<String>,
     text: Option<String>,
     size: Option<f32>,
@@ -205,7 +239,20 @@ impl Layout {
             brightness: s.brightness,
             respect_inhibitors: s.respect_inhibitors,
         });
-        Ok(Self { pages, start: index[cfg.start_page.as_str()], sleep })
+        Ok(Self { pages, start: index[cfg.start_page.as_str()], sleep, theme: theme.clone() })
+    }
+
+    /// Плитка, которую скрипт поставил на место (`set`): обычная, без виджета.
+    pub fn render_tile(&self, tc: &TileConfig, target: Target, text: &mut TextRenderer) -> Result<Visual> {
+        let mut ctx = Ctx { text, font: self.theme.font.as_deref(), accent: self.theme.accent.0 };
+        let style = style(tc, target, &self.theme, None, "скрипт");
+        compose(&style, style.text.as_deref(), None, target, &mut ctx)
+    }
+
+    /// Растяжка, которую нарисовал скрипт (`span`).
+    pub fn render_span(&self, span: &SpanConfig, text: &mut TextRenderer) -> Result<Vec<(Target, Visual)>> {
+        let mut ctx = Ctx { text, font: self.theme.font.as_deref(), accent: self.theme.accent.0 };
+        render_span(span, &self.theme, &mut ctx)
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
@@ -231,7 +278,7 @@ fn widget(tc: &TileConfig, kind: WidgetKind, target: Target, theme: &Theme, loca
         .when
         .iter()
         .enumerate()
-        .map(|(i, rule)| (condition(rule), override_style(&base, rule, target, &format!("{at} when #{}", i + 1))))
+        .map(|(i, rule)| (condition(rule), override_style(&base, rule, target, Placement::of(tc), &format!("{at} when #{}", i + 1))))
         .collect();
     let placeholder_text = base.text.as_ref().map(|t| Reading::placeholder().fill(t));
     let placeholder = compose(&base, placeholder_text.as_deref(), None, target, ctx)?;
@@ -262,8 +309,11 @@ fn non_empty(t: &Option<String>) -> Option<Option<String>> {
 }
 
 fn style(tc: &TileConfig, target: Target, theme: &Theme, default_text: Option<&str>, at: &str) -> Style {
+    let place = Placement::of(tc);
+    let image = tc.image.as_ref().and_then(|p| load_image(p, target, place, at));
     Style {
-        image: tc.image.as_ref().and_then(|p| load_image(p, target, at)),
+        recolor: place.recolor_for(image.as_deref()),
+        image,
         icon: non_empty(&tc.icon).flatten(),
         text: non_empty(&tc.text).unwrap_or_else(|| default_text.map(String::from)),
         size: tc.size,
@@ -272,12 +322,14 @@ fn style(tc: &TileConfig, target: Target, theme: &Theme, default_text: Option<&s
     }
 }
 
-fn override_style(base: &Style, rule: &RuleConfig, target: Target, at: &str) -> Style {
+fn override_style(base: &Style, rule: &RuleConfig, target: Target, place: Placement, at: &str) -> Style {
+    let image = match &rule.image {
+        Some(p) => load_image(p, target, place, at),
+        None => base.image.clone(),
+    };
     Style {
-        image: match &rule.image {
-            Some(p) => load_image(p, target, at),
-            None => base.image.clone(),
-        },
+        recolor: place.recolor_for(image.as_deref()),
+        image,
         icon: non_empty(&rule.icon).unwrap_or_else(|| base.icon.clone()),
         text: non_empty(&rule.text).unwrap_or_else(|| base.text.clone()),
         size: rule.size.or(base.size),
@@ -287,11 +339,14 @@ fn override_style(base: &Style, rule: &RuleConfig, target: Target, at: &str) -> 
 }
 
 /// Кадры картинки, уже вписанные в плитку. Ошибка — не повод ронять весь конфиг.
-fn load_image(path: &std::path::Path, target: Target, at: &str) -> Option<Arc<Vec<(RgbaImage, Duration)>>> {
-    match media::decode(path) {
+fn load_image(path: &std::path::Path, target: Target, place: Placement, at: &str) -> Option<Arc<Img>> {
+    match media::decode_shared(path) {
         Ok(frames) => {
             let size = target.image_size();
-            Some(Arc::new(frames.into_iter().map(|(img, d)| (media::fit(img, size), d)).collect()))
+            // Значок или фото — по исходнику: поля от уменьшения не в счёт.
+            let icon = frames.first().is_some_and(|(img, _)| media::looks_like_icon(img));
+            let frames = frames.iter().map(|(img, d)| (media::place(img, size, place.zoom, place.offset), *d)).collect();
+            Some(Arc::new(Img { frames, icon }))
         }
         Err(e) => {
             eprintln!("{at}: не удалось загрузить {}: {e:#}", path.display());
@@ -319,7 +374,10 @@ fn compose(style: &Style, text: Option<&str>, bar: Option<f32>, target: Target, 
         let text_style = TextStyle { color: style.fg, font: ctx.font, size: style.size };
         match (img, style.icon.as_deref(), text) {
             (Some(img), _, caption) => {
-                media::overlay(&mut canvas, img);
+                match style.recolor {
+                    Some(tint) => media::overlay(&mut canvas, &media::recolor(img, tint, style.bg, style.fg)),
+                    None => media::overlay(&mut canvas, img),
+                }
                 if let Some(caption) = caption {
                     draw_caption(&mut canvas, bottom, caption, &text_style, style.bg, ctx.text);
                 }
@@ -346,7 +404,7 @@ fn compose(style: &Style, text: Option<&str>, bar: Option<f32>, target: Target, 
         media::encode(&canvas)
     };
 
-    let frames = match &style.image {
+    let frames = match style.image.as_ref().map(|i| &i.frames) {
         Some(frames) if frames.len() > 1 => frames,
         Some(frames) => return Ok(Visual::Static(draw(frames.first().map(|(img, _)| img), ctx)?.into())),
         None => return Ok(Visual::Static(draw(None, ctx)?.into())),

@@ -1,7 +1,9 @@
 //! Управление работающим демоном через Unix-сокет: одна строка запроса — одна строка ответа.
 //!
 //! `page <имя>` — переключить страницу, `sleep` / `wake` — сон, `reload` — перечитать конфиг,
-//! `status` — состояние (`panel=yes page=main sleeping=no`), `ping` — жив ли демон.
+//! `press <N>` — как будто нажали кнопку N (проверить скрипты и команды без панели),
+//! `status` — состояние (`panel=yes page=main sleeping=no`), `ping` — жив ли демон,
+//! `script-errors` — последние ошибки скриптов через табуляцию.
 
 use std::{
     io::{BufRead, BufReader, Write},
@@ -22,6 +24,8 @@ pub enum Request {
     Sleep,
     Wake,
     Reload,
+    Press(u8),
+    ScriptErrors,
 }
 
 /// Запрос вместе с каналом для ответа: `Ok` — текст для пользователя, `Err` — ошибка.
@@ -89,6 +93,11 @@ fn handle(stream: UnixStream, tx: &Sender<Event>) -> Result<()> {
         (Some("status"), None) => Request::Status,
         (Some("sleep"), None) => Request::Sleep,
         (Some("wake"), None) => Request::Wake,
+        (Some("script-errors"), None) => Request::ScriptErrors,
+        (Some("press"), Some(n)) => match n.parse() {
+            Ok(n) => Request::Press(n),
+            Err(_) => return answer(&stream, Err(format!("press: «{n}» — не номер кнопки"))),
+        },
         _ => return answer(&stream, Err(format!("непонятная команда: {}", line.trim()))),
     };
 

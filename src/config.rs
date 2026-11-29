@@ -23,6 +23,10 @@ pub struct Config {
     /// Локаль для названий дней и месяцев в часах (`ru_RU`, `pl_PL`…);
     /// по умолчанию — из LC_ALL / LC_TIME / LANG.
     pub locale: Option<String>,
+    /// Скрипты на Rhai (`scripts = ["scripts/cat.rhai"]`): отвечают на нажатия и таймеры,
+    /// меняют вид кнопок. Пути — как у картинок.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<PathBuf>,
     /// Оформление. Нет в своём конфиге — берётся из системного (тема bash-theme в NixOS).
     pub theme: Option<Theme>,
     /// Режим сна: своя страница по бездействию или по команде.
@@ -45,7 +49,7 @@ pub struct SleepConfig {
     pub respect_inhibitors: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Theme {
     pub background: Color,
@@ -82,7 +86,7 @@ pub struct PageConfig {
 }
 
 /// Текст на несколько кнопок: части через пробел — по местам, шрифт у всех общий.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpanConfig {
     /// Кнопки слева направо (или в любом нужном порядке).
@@ -102,7 +106,7 @@ pub struct SpanConfig {
     pub page: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum OneOrMany<T> {
     One(T),
@@ -166,11 +170,18 @@ impl SpanConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileConfig {
     /// PNG / JPEG / GIF / WebP. `~/` и относительные пути (от папки конфига) разрешены.
     pub image: Option<PathBuf>,
+    /// Масштаб картинки: 1 — заполнить плитку (лишнее обрезается по краям),
+    /// меньше — видно больше картинки, по краям фон; больше — крупнее.
+    pub zoom: Option<f32>,
+    /// Сдвиг картинки в пикселях плитки: `[вправо, вниз]`.
+    pub offset: Option<[f32; 2]>,
+    /// Перекрасить картинку в цвета плитки — чтобы всё было в одном стиле.
+    pub recolor: Option<Recolor>,
     /// Значок: эмодзи или символ, рисуется крупно, как картинка.
     pub icon: Option<String>,
     /// Текст. Вместе с картинкой или значком — подпись внизу.
@@ -204,6 +215,35 @@ pub struct TileConfig {
     pub when: Vec<RuleConfig>,
 }
 
+/// Как перекрашивать картинку в цвета плитки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Recolor {
+    /// С прозрачностью (значок) — силуэт, без неё (фото) — тона.
+    Auto,
+    /// Силуэт цветом текста; прозрачность сохраняется.
+    Tint,
+    /// Тёмное — цветом фона, светлое — цветом текста (на светлой теме наоборот).
+    Duotone,
+}
+
+impl TileConfig {
+    /// Плитка без единой настройки — её можно не хранить. Масштаб, сдвиг и перекраска
+    /// без картинки ничего не значат и не считаются.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn is_empty(&self) -> bool {
+        self.image.is_none()
+            && self.icon.is_none()
+            && self.text.is_none()
+            && self.size.is_none()
+            && self.background.is_none()
+            && self.foreground.is_none()
+            && self.command.is_none()
+            && self.page.is_none()
+            && self.widget.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WidgetKind {
@@ -216,7 +256,7 @@ pub enum WidgetKind {
 }
 
 /// Правило `[[page.X.key.N.when]]`: условие + чем заменить вид плитки.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleConfig {
     /// Значение ≥ from.
@@ -366,6 +406,14 @@ impl TryFrom<String> for Color {
     }
 }
 
+/// Больше — картинка размером в десятки плиток, это уже ошибка.
+pub const MAX_ZOOM: f32 = 20.0;
+
+/// Не больше нуля — или вовсе не число (NaN тоже не годится в секунды).
+fn not_positive(x: f64) -> bool {
+    x.is_nan() || x <= 0.0
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -406,10 +454,11 @@ impl Config {
         self.theme.clone().unwrap_or_default()
     }
 
-    /// TOML для записи на диск.
+    /// TOML для записи на диск. Списки — в одну строку (`keys = [5, 6, 7]`): так файл
+    /// короче и его удобно читать глазами.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn to_toml(&self) -> Result<String> {
-        Ok(toml::to_string_pretty(self)?)
+        Ok(toml::to_string(self)?)
     }
 
     fn validate(&mut self, base: &Path) -> Result<()> {
@@ -420,11 +469,14 @@ impl Config {
             bail!("start_page = «{}», но такой страницы нет", self.start_page);
         }
         let names: Vec<String> = self.page.keys().cloned().collect();
+        for script in &mut self.scripts {
+            *script = resolve(base, script);
+        }
         if let Some(sleep) = &self.sleep {
             if !names.contains(&sleep.page) {
                 bail!("[sleep] page = «{}», но такой страницы нет", sleep.page);
             }
-            if sleep.after.is_some_and(|a| !(a > 0.0)) {
+            if sleep.after.is_some_and(not_positive) {
                 bail!("[sleep] after должен быть больше нуля");
             }
         }
@@ -433,15 +485,15 @@ impl Config {
             for (index, tile) in &mut page.key {
                 let t = tile_target(name, "key", index)?;
                 taken.insert(t);
-                check_tile(name, t, tile, &names, base)?;
+                check_tile(t, tile, &names, base).context(Place::Tile { page: name.clone(), target: t })?;
             }
             for (index, tile) in &mut page.side {
                 let t = tile_target(name, "side", index)?;
                 taken.insert(t);
-                check_tile(name, t, tile, &names, base)?;
+                check_tile(t, tile, &names, base).context(Place::Tile { page: name.clone(), target: t })?;
             }
             for (i, span) in page.span.iter().enumerate() {
-                check_span(&format!("[[page.{name}.span]] #{}", i + 1), span, &mut taken, &names)?;
+                check_span(span, &mut taken, &names).context(Place::Span { page: name.clone(), index: i })?;
             }
         }
         Ok(())
@@ -457,49 +509,79 @@ impl Config {
     }
 }
 
-fn check_span(at: &str, span: &SpanConfig, taken: &mut HashSet<Target>, pages: &[String]) -> Result<()> {
-    if span.keys.is_empty() == span.side.is_empty() {
-        bail!("{at}: укажи либо keys = [...], либо side = [...]");
+/// Где в конфиге ошибка — редактор по ней подсвечивает плитку или растяжку.
+/// Достаётся из ошибки проверки через `downcast_ref::<Place>()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Tile { page: String, target: Target },
+    Span { page: String, index: usize },
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Place::Tile { page, target: Target::Key(i) } => write!(f, "[page.{page}.key.{i}]"),
+            Place::Tile { page, target: Target::Side(i) } => write!(f, "[page.{page}.side.{i}]"),
+            Place::Span { page, index } => write!(f, "[[page.{page}.span]] #{}", index + 1),
+        }
     }
+}
+
+fn check_span(span: &SpanConfig, taken: &mut HashSet<Target>, pages: &[String]) -> Result<()> {
+    span.check_shape()?;
     if !span.side.is_empty() && (span.command.is_some() || span.page.is_some()) {
-        bail!("{at}: экранчик не нажимается, command/page там не сработают");
+        bail!("экранчик не нажимается, command/page там не сработают");
     }
     for t in span.targets() {
-        let ok = match t {
-            Target::Key(k) => k < KEY_COUNT,
-            Target::Side(s) => s < SIDE_TILES,
-        };
-        if !ok {
-            bail!("{at}: места {t:?} нет на панели");
-        }
         if !taken.insert(t) {
-            bail!("{at}: место {t:?} уже занято другой плиткой");
+            bail!("место «{t}» уже занято другой плиткой");
         }
-    }
-    let places = span.targets().len();
-    for (f, parts) in span.parts().iter().enumerate() {
-        if parts.len() != places {
-            bail!(
-                "{at}: в кадре {} частей через пробел {}, а мест {places} — должно совпадать",
-                f + 1,
-                parts.len()
-            );
-        }
-    }
-    let frames = span.text.to_vec().len();
-    let delays = span.frame_delays();
-    if delays.len() != frames {
-        bail!("{at}: кадров {frames}, а задержек {}", delays.len());
-    }
-    if delays.iter().any(|d| !(*d > 0.0)) {
-        bail!("{at}: задержки должны быть больше нуля");
     }
     if let Some(target) = &span.page
         && !pages.contains(target)
     {
-        bail!("{at}: page = «{target}», но такой страницы нет");
+        bail!("page = «{target}», но такой страницы нет");
     }
     Ok(())
+}
+
+impl SpanConfig {
+    /// Растяжка сама по себе правильная: места есть на панели и не повторяются, частей
+    /// в каждом кадре столько же, сколько мест, задержки сходятся с кадрами.
+    /// (Скрипты собирают растяжки на лету — проверка та же, что для конфига.)
+    pub fn check_shape(&self) -> Result<()> {
+        if self.keys.is_empty() == self.side.is_empty() {
+            bail!("укажи либо keys = [...], либо side = [...]");
+        }
+        let mut seen = HashSet::new();
+        for t in self.targets() {
+            let ok = match t {
+                Target::Key(k) => k < KEY_COUNT,
+                Target::Side(s) => s < SIDE_TILES,
+            };
+            if !ok {
+                bail!("места «{t}» нет на панели");
+            }
+            if !seen.insert(t) {
+                bail!("место «{t}» указано дважды");
+            }
+        }
+        let places = self.targets().len();
+        for (f, parts) in self.parts().iter().enumerate() {
+            if parts.len() != places {
+                bail!("в кадре {} частей через пробел {}, а мест {places} — должно совпадать", f + 1, parts.len());
+            }
+        }
+        let frames = self.text.to_vec().len();
+        let delays = self.frame_delays();
+        if delays.len() != frames {
+            bail!("кадров {frames}, а задержек {}", delays.len());
+        }
+        if delays.iter().copied().any(not_positive) {
+            bail!("задержки должны быть больше нуля");
+        }
+        Ok(())
+    }
 }
 
 fn tile_target(page: &str, kind: &str, index: &str) -> Result<Target> {
@@ -514,23 +596,25 @@ fn tile_target(page: &str, kind: &str, index: &str) -> Result<Target> {
     }
 }
 
-fn check_tile(page: &str, t: Target, tile: &mut TileConfig, pages: &[String], base: &Path) -> Result<()> {
-    let at = || match t {
-        Target::Key(i) => format!("[page.{page}.key.{i}]"),
-        Target::Side(i) => format!("[page.{page}.side.{i}]"),
-    };
+fn check_tile(t: Target, tile: &mut TileConfig, pages: &[String], base: &Path) -> Result<()> {
     if matches!(t, Target::Side(_)) && (tile.command.is_some() || tile.page.is_some()) {
-        bail!("{}: экранчик не нажимается, command/page там не сработают", at());
+        bail!("экранчик не нажимается, command/page там не сработают");
     }
     if let Some(target) = &tile.page
         && !pages.contains(target)
     {
-        bail!("{}: page = «{target}», но такой страницы нет", at());
+        bail!("page = «{target}», но такой страницы нет");
     }
     if let Some(img) = &mut tile.image {
         *img = resolve(base, img);
     }
-    check_widget(tile).map_err(|e| anyhow::anyhow!("{}: {e}", at()))?;
+    if tile.zoom.is_some_and(|z| not_positive(f64::from(z)) || z > MAX_ZOOM) {
+        bail!("zoom должен быть больше 0 и не больше {MAX_ZOOM}");
+    }
+    if tile.offset.is_some_and(|o| o.iter().any(|v| !v.is_finite())) {
+        bail!("offset — два числа: [вправо, вниз]");
+    }
+    check_widget(tile).map_err(anyhow::Error::msg)?;
     for rule in &mut tile.when {
         if let Some(img) = &mut rule.image {
             *img = resolve(base, img);
@@ -562,7 +646,7 @@ fn check_widget(tile: &TileConfig) -> Result<(), String> {
     if kind == Some(WidgetKind::Command) && tile.run.is_none() {
         return Err("widget = \"command\" требует run = \"команда\"".into());
     }
-    if tile.interval.is_some_and(|i| !(i > 0.0)) {
+    if tile.interval.is_some_and(not_positive) {
         return Err("interval должен быть больше нуля".into());
     }
     for (i, rule) in tile.when.iter().enumerate() {
@@ -575,7 +659,7 @@ fn check_widget(tile: &TileConfig) -> Result<(), String> {
 }
 
 /// `~/x` → `$HOME/x`, относительный путь → от папки конфига.
-fn resolve(base: &Path, p: &Path) -> PathBuf {
+pub fn resolve(base: &Path, p: &Path) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~")
         && let Some(home) = std::env::var_os("HOME")
     {
@@ -681,6 +765,29 @@ mod tests {
         assert!(text.contains(r##"background = "#11111b""##), "{text}");
         assert!(text.contains(r#"from = "22:00""#), "{text}");
         assert!(text.contains("from = 80"), "{text}");
+    }
+
+    /// Ошибка проверки знает, где она: редактор подсвечивает это место.
+    #[test]
+    fn errors_carry_place() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [page.main.key.3]
+            widget = "command"
+            [[page.main.span]]
+            keys = [5, 6]
+            text = "a"
+            "#,
+        )
+        .unwrap();
+        let err = cfg.validated(Path::new("/")).unwrap_err();
+        assert_eq!(err.downcast_ref::<Place>(), Some(&Place::Tile { page: "main".into(), target: Target::Key(3) }));
+        assert!(format!("{err:#}").starts_with("[page.main.key.3]: "), "{err:#}");
+
+        let mut cfg = cfg;
+        cfg.page.get_mut("main").unwrap().key.clear();
+        let err = cfg.validated(Path::new("/")).unwrap_err();
+        assert_eq!(err.downcast_ref::<Place>(), Some(&Place::Span { page: "main".into(), index: 0 }));
     }
 
     #[test]

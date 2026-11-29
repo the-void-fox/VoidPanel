@@ -4,9 +4,13 @@
 //! Всё общение с панелью — в одном потоке. Сокет и команды виджетов работают в своих
 //! потоках и присылают события через канал; основной цикл разбирает его между чтениями.
 //! `view` — что должно быть на каждом месте; на панель уходят только изменившиеся места.
+//!
+//! Скрипты (`script.rs`) вызываются здесь же, в потоке панели: их просьбы (сменить вид
+//! кнопки, страницу, запустить команду) выполняются сразу после вызова. Что скрипт
+//! поставил на место, лежит в `overrides` поверх раскладки из конфига.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -22,10 +26,11 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    config::ConfigSource,
+    config::{self, Config, ConfigSource, TileConfig},
     control::{self, Envelope, Request},
     pages::{Content, Layout, Visual, Widget, WidgetKey},
-    panel::{Input, Panel, SLOTS, Target},
+    panel::{COLS, Input, KEY_COUNT, KEY_IMAGE_SIZE, Panel, SIDE_IMAGE_SIZE, SLOTS, Target},
+    script::{self, Action, Scripts},
     text::TextRenderer,
     watch,
     widgets::{self, Reading, Sensors, Source},
@@ -37,6 +42,8 @@ const MAX_WAIT: Duration = Duration::from_millis(50);
 const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 /// Как часто проверять, не поменялся ли файл конфига.
 const CONFIG_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// Сколько событий скриптов подряд разбирать: сон и пробуждение по кругу не повесят демон.
+const SCRIPT_EVENTS_PER_TICK: usize = 64;
 
 pub enum Event {
     Control(Envelope),
@@ -55,10 +62,14 @@ pub fn run(source: ConfigSource, stop: Arc<AtomicBool>) -> Result<()> {
     let cfg = source.load()?;
     let layout = Layout::build(&cfg, &mut text)?;
     println!("Конфиг: {} (страниц: {})", source.main_path().display(), layout.pages.len());
+    let scripts = load_scripts(&cfg, &layout);
 
     let (tx, rx) = mpsc::channel();
     let socket = control::serve(tx.clone())?;
-    watch::suspend(tx.clone());
+    // Подделке панели (проверка без железа) незачем задерживать сон системы.
+    if std::env::var_os(FAKE_PANEL).is_none() {
+        watch::suspend(tx.clone());
+    }
 
     let now = Instant::now();
     let mut daemon = Daemon {
@@ -86,7 +97,13 @@ pub fn run(source: ConfigSource, stop: Arc<AtomicBool>) -> Result<()> {
         config_stamps: Vec::new(),
         config_checked: now,
         connected: false,
+        cfg,
+        scripts,
+        overrides: HashMap::new(),
+        script_events: VecDeque::new(),
+        shown_page: None,
     };
+    daemon.run_scripts();
     daemon.config_stamps = daemon.stamps();
     daemon.sync_idle_watcher();
     let result = daemon.main_loop();
@@ -132,6 +149,14 @@ struct Daemon {
     config_checked: Instant,
     /// Панель сейчас подключена (для `status`).
     connected: bool,
+    /// Конфиг, по которому собрана раскладка: от его плиток `set()` в скриптах берёт вид.
+    cfg: Config,
+    scripts: Scripts,
+    /// Что скрипты поставили на места: (страница, место) → картинка поверх конфига.
+    overrides: HashMap<(usize, usize), Visual>,
+    script_events: VecDeque<script::Event>,
+    /// О какой странице скрипты уже знают (`on_page`).
+    shown_page: Option<String>,
 }
 
 /// Куда на самом деле указывает конфиг (NixOS меняет цель ссылки), когда менялся и какого размера.
@@ -184,7 +209,7 @@ struct WidgetRun {
 
 /// Состояние подключённой панели.
 struct Session {
-    panel: Panel,
+    panel: Device,
     /// Хэш JPEG, который сейчас на каждом месте; `None` — неизвестно.
     shown: [Option<u64>; SLOTS],
     brightness: Option<u8>,
@@ -199,7 +224,7 @@ impl Daemon {
     fn main_loop(&mut self) -> Result<()> {
         let mut last_err = String::new();
         while !self.stopping() {
-            match Panel::open() {
+            match Device::open() {
                 Ok(panel) => {
                     last_err.clear();
                     println!("Панель подключена");
@@ -229,10 +254,15 @@ impl Daemon {
                 match self.rx.recv_timeout(left.min(Duration::from_millis(250))) {
                     Ok(event) => {
                         self.handle(event);
+                        self.run_scripts();
                         // Панели нет — рисовать нечего, не задерживаем сон системы.
                         self.ack_suspend();
                     }
-                    Err(RecvTimeoutError::Timeout) => self.check_config_file(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.check_config_file();
+                        self.fire_script_timers();
+                        self.run_scripts();
+                    }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -241,7 +271,7 @@ impl Daemon {
     }
 
     /// Один сеанс с подключённой панелью. `Ok` — остановка по сигналу, `Err` — обрыв.
-    fn session(&mut self, panel: Panel) -> Result<()> {
+    fn session(&mut self, panel: Device) -> Result<()> {
         let mut s = Session { panel, shown: [None; SLOTS], brightness: None, next_ping: Instant::now() + KEEP_ALIVE_EVERY };
         s.panel.init()?;
         s.panel.clear_all()?;
@@ -268,6 +298,8 @@ impl Daemon {
             if self.redraw {
                 self.rebuild_view();
             }
+            self.fire_script_timers();
+            self.run_scripts();
             self.update_widgets();
             self.step_animations();
             self.apply(&mut s)?;
@@ -312,6 +344,19 @@ impl Daemon {
             .map(|(slot, _)| WidgetRun { slot, due: now, running: false, key: None })
             .collect();
         self.announce = Some((page.name.clone(), now));
+        let name = page.name.clone();
+        // Что скрипты поставили на эту страницу — поверх конфига; виджеты там молчат.
+        for (&(p, slot), visual) in &self.overrides {
+            if p == self.page && slot < self.view.len() {
+                self.view[slot] = SlotView::new(visual.clone(), Duration::ZERO);
+            }
+        }
+        let (overrides, current) = (&self.overrides, self.page);
+        self.widgets.retain(|w| !overrides.contains_key(&(current, w.slot)));
+        if self.shown_page.as_deref() != Some(name.as_str()) {
+            self.shown_page = Some(name.clone());
+            self.script_events.push_back(script::Event::Page(name));
+        }
         self.update_widgets();
     }
 
@@ -380,7 +425,7 @@ impl Daemon {
         // +1 мс, чтобы проснуться уже после смены кадра, а не за миг до неё.
         let anims = self.view.iter().filter_map(|v| v.visual.frame_at(elapsed).1).map(|left| now + left + Duration::from_millis(1));
         let widgets = self.widgets.iter().filter(|w| !w.running).map(|w| w.due);
-        anims.chain(widgets).min()
+        anims.chain(widgets).chain(self.scripts.next_timer()).min()
     }
 
     fn handle(&mut self, event: Event) {
@@ -425,8 +470,22 @@ impl Daemon {
     }
 
     fn press(&mut self, slot: usize) {
+        let now = Instant::now();
+        let was_sleeping = self.sleeping.is_some();
+        // Сначала скрипты: съеденное нажатие не будит панель и не запускает команду.
+        self.scripts.record_press(slot, now);
+        self.script_context();
+        let consumed = self.scripts.handle(script::Event::Press(slot));
+        self.run_scripts();
+        if consumed {
+            if self.sleeping.is_none() {
+                self.last_activity = now;
+            }
+            println!("[{slot:2}] скрипт");
+            return;
+        }
         // Во сне нажатие только будит — случайно запустить команду спросонья не хочется.
-        if self.wake() {
+        if self.wake() || was_sleeping {
             return;
         }
         let tile = &self.layout.pages[self.page].tiles[slot];
@@ -511,6 +570,7 @@ impl Daemon {
         self.sleeping = Some(Sleeping { return_page: self.layout.pages[self.page].name.clone(), reason });
         self.page = spec.page;
         self.redraw = true;
+        self.script_events.push_back(script::Event::Sleep);
         println!("Сон ({})", match reason {
             SleepReason::Idle => "бездействие",
             SleepReason::Suspend => "ПК засыпает",
@@ -525,8 +585,153 @@ impl Daemon {
         let Some(sleeping) = self.sleeping.take() else { return false };
         self.page = self.layout.find(&sleeping.return_page).unwrap_or(self.layout.start);
         self.redraw = true;
+        self.script_events.push_back(script::Event::Wake);
         println!("Проснулась");
         true
+    }
+
+    // ------------------------------------------------------------ скрипты
+
+    /// Скриптам — что сейчас на панели (перед каждым их вызовом).
+    fn script_context(&self) {
+        self.scripts.set_context(&self.layout.pages[self.page].name, self.sleeping.is_some());
+    }
+
+    fn fire_script_timers(&mut self) {
+        let now = Instant::now();
+        if self.scripts.next_timer().is_some_and(|t| t <= now) {
+            self.script_context();
+            self.scripts.fire_timers(now);
+        }
+    }
+
+    /// Выполняет просьбы скриптов и раздаёт им накопившиеся события.
+    fn run_scripts(&mut self) {
+        let mut budget = SCRIPT_EVENTS_PER_TICK;
+        loop {
+            self.apply_script_actions();
+            let Some(event) = self.script_events.pop_front() else { return };
+            if budget == 0 {
+                eprintln!("скрипты: слишком много событий подряд (сон и пробуждение по кругу?) — остальные пропущены");
+                self.script_events.clear();
+                return;
+            }
+            budget -= 1;
+            self.script_context();
+            self.scripts.handle(event);
+        }
+    }
+
+    fn apply_script_actions(&mut self) {
+        for action in self.scripts.take_actions() {
+            match action {
+                Action::Set { slot, look, remove } => self.script_set(slot, look, &remove),
+                Action::Reset(None) => {
+                    let current = self.page;
+                    let mine: Vec<usize> = self.overrides.keys().filter(|(p, _)| *p == current).map(|(_, s)| *s).collect();
+                    self.overrides.clear();
+                    for slot in mine {
+                        self.restore_slot(slot);
+                    }
+                }
+                Action::Reset(Some(slot)) => {
+                    if self.overrides.remove(&(self.page, slot)).is_some() {
+                        self.restore_slot(slot);
+                    }
+                }
+                Action::Span(span) => match self.layout.render_span(&span, &mut self.text) {
+                    Ok(parts) => parts.into_iter().for_each(|(t, v)| self.show_override(t.slot(), v)),
+                    Err(e) => eprintln!("скрипт: span(): {e:#}"),
+                },
+                Action::Page(name) => {
+                    if let Some(i) = self.layout.find(&name) {
+                        // Как и выбор страницы из сокета, это важнее сна.
+                        if self.sleeping.take().is_some() {
+                            self.script_events.push_back(script::Event::Wake);
+                        }
+                        self.last_activity = Instant::now();
+                        self.page = i;
+                        self.redraw = true;
+                    }
+                }
+                Action::Sleep => {
+                    if let Err(e) = self.enter_sleep(SleepReason::Command) {
+                        eprintln!("скрипт: sleep(): {e}");
+                    }
+                }
+                Action::Wake => {
+                    self.wake();
+                }
+                Action::Run(cmd) => {
+                    println!("[скрипт] {cmd}");
+                    spawn(&cmd);
+                    self.refresh_command_widgets_soon();
+                }
+            }
+        }
+    }
+
+    /// `set()`: поля из скрипта поверх плитки из конфига (без её виджета и действий).
+    fn script_set(&mut self, slot: usize, look: toml::Table, remove: &[String]) {
+        let mut table = toml::Table::try_from(self.base_tile(slot)).unwrap_or_default();
+        for k in remove {
+            table.remove(k);
+        }
+        table.extend(look);
+        let mut tile: TileConfig = match table.try_into() {
+            Ok(t) => t,
+            Err(e) => return eprintln!("скрипт: set({slot}): {e}"),
+        };
+        if let Some(img) = &mut tile.image {
+            let dir = self.source.main_path().parent().map(Path::to_path_buf).unwrap_or_default();
+            *img = config::resolve(&dir, img);
+        }
+        match self.layout.render_tile(&tile, Target::from_slot(slot), &mut self.text) {
+            Ok(visual) => self.show_override(slot, visual),
+            Err(e) => eprintln!("скрипт: set({slot}): {e:#}"),
+        }
+    }
+
+    /// Вид места в конфиге, от которого `set()` меняет только названные поля.
+    fn base_tile(&self, slot: usize) -> TileConfig {
+        let target = Target::from_slot(slot);
+        let Some(page) = self.cfg.page.get(&self.layout.pages[self.page].name) else { return TileConfig::default() };
+        if let Some((_, t)) = Config::tiles(page).find(|(t, _)| *t == target) {
+            return match t.widget {
+                // Шаблон виджета ({value}) без значения бессмыслен — только цвета.
+                Some(_) => TileConfig { background: t.background, foreground: t.foreground, ..Default::default() },
+                None => TileConfig { command: None, page: None, ..t.clone() },
+            };
+        }
+        match page.span.iter().find(|s| s.targets().contains(&target)) {
+            Some(span) => TileConfig { background: span.background, foreground: span.foreground, ..Default::default() },
+            None => TileConfig::default(),
+        }
+    }
+
+    fn show_override(&mut self, slot: usize, visual: Visual) {
+        if let Some(v) = self.view.get_mut(slot) {
+            *v = SlotView::new(visual.clone(), self.page_start.elapsed());
+        }
+        self.widgets.retain(|w| w.slot != slot);
+        self.overrides.insert((self.page, slot), visual);
+    }
+
+    /// Место текущей страницы — снова как в конфиге (виджет оживает).
+    fn restore_slot(&mut self, slot: usize) {
+        let Some(tile) = self.layout.pages[self.page].tiles.get(slot) else { return };
+        let visual = match &tile.content {
+            Content::Static(v) => v.clone(),
+            Content::Widget(w) => {
+                if !self.widgets.iter().any(|r| r.slot == slot) {
+                    self.widgets.push(WidgetRun { slot, due: Instant::now(), running: false, key: None });
+                }
+                w.placeholder.clone()
+            }
+        };
+        if let Some(v) = self.view.get_mut(slot) {
+            *v = SlotView::new(visual, self.page_start.elapsed());
+        }
     }
 
     // ------------------------------------------------------------ команды
@@ -535,9 +740,11 @@ impl Daemon {
         let result = match env.request {
             // Машиночитаемо: «ключ=значение» через пробел; имя страницы — последним, в нём бывают пробелы.
             Request::Status => Ok(format!(
-                "panel={} sleeping={} page={}",
+                "panel={} sleeping={} scripts={} script_errors={} page={}",
                 if self.connected { "yes" } else { "no" },
                 if self.sleeping.is_some() { "yes" } else { "no" },
+                self.scripts.names().len(),
+                self.scripts.errors().len(),
                 self.layout.pages[self.page].name
             )),
             Request::Page(name) => match self.layout.find(&name) {
@@ -552,14 +759,22 @@ impl Daemon {
                 None => Err(format!("нет страницы «{name}»")),
             },
             Request::Sleep => self.enter_sleep(SleepReason::Command).map(|()| "сплю".into()),
+            Request::Press(key) if key < KEY_COUNT => {
+                self.press(usize::from(key));
+                Ok(format!("нажата кнопка {key}"))
+            }
+            Request::Press(key) => Err(format!("кнопки {key} нет: 0–{}", KEY_COUNT - 1)),
+            // Ответ — одна строка: ошибки через табуляцию.
+            Request::ScriptErrors => Ok(self.scripts.errors().iter().map(|e| e.replace(['\t', '\n'], " ")).collect::<Vec<_>>().join("\t")),
             Request::Wake => Ok(if self.wake() { "проснулась".into() } else { "и так не спит".into() }),
             Request::Reload => self.reload().map_err(|e| format!("{e:#}")),
         };
         env.reply.send(result).ok();
     }
 
+    /// Конфиг и скрипты: правка любого файла перечитывает всё.
     fn stamps(&self) -> Vec<Option<Stamp>> {
-        self.source.watched().iter().map(|p| stamp(p)).collect()
+        self.source.watched().iter().chain(&self.cfg.scripts).map(|p| stamp(p)).collect()
     }
 
     /// Перечитывает конфиг, если файл поменялся (правка руками, редактор или пересборка NixOS).
@@ -594,10 +809,25 @@ impl Daemon {
             self.wake();
         }
         self.sync_idle_watcher();
+        // Скрипты — заново, с чистого листа: их картинки и таймеры уходят.
+        self.overrides.clear();
+        self.scripts = load_scripts(&cfg, &self.layout);
+        self.shown_page = None;
+        self.cfg = cfg;
+        self.config_stamps = self.stamps();
+        self.run_scripts();
         let msg = format!("конфиг перечитан, страниц: {}", self.layout.pages.len());
         println!("{msg}");
         Ok(msg)
     }
+}
+
+fn load_scripts(cfg: &Config, layout: &Layout) -> Scripts {
+    let scripts = Scripts::load(&cfg.scripts, layout.pages.iter().map(|p| p.name.clone()).collect());
+    if !scripts.is_empty() {
+        println!("Скрипты: {}", scripts.names().join(", "));
+    }
+    scripts
 }
 
 /// Перерисовывает виджет, если от нового значения что-то поменялось на картинке.
@@ -640,5 +870,123 @@ fn spawn(cmd: &str) {
         // Ждём в отдельном потоке, чтобы не копились зомби.
         Ok(mut child) => drop(thread::spawn(move || child.wait())),
         Err(e) => eprintln!("не удалось запустить «{cmd}»: {e}"),
+    }
+}
+
+// ------------------------------------------------------------ панель или подделка
+
+/// Проверка без железа: `VOIDPANEL_FAKE_PANEL=папка voidpanel run` рисует панель
+/// в `папка/panel.png`, а нажимают через `voidpanel press N`.
+const FAKE_PANEL: &str = "VOIDPANEL_FAKE_PANEL";
+
+enum Device {
+    Real(Panel),
+    Fake(FakePanel),
+}
+
+impl Device {
+    fn open() -> Result<Self> {
+        match std::env::var_os(FAKE_PANEL) {
+            Some(dir) => {
+                let dir = PathBuf::from(dir);
+                std::fs::create_dir_all(&dir)?;
+                Ok(Device::Fake(FakePanel { dir, tiles: vec![None; SLOTS] }))
+            }
+            None => Panel::open().map(Device::Real),
+        }
+    }
+
+    fn init(&mut self) -> Result<()> {
+        match self {
+            Device::Real(p) => p.init(),
+            Device::Fake(_) => Ok(()),
+        }
+    }
+
+    fn set_brightness(&mut self, percent: u8) -> Result<()> {
+        match self {
+            Device::Real(p) => p.set_brightness(percent),
+            Device::Fake(_) => Ok(()),
+        }
+    }
+
+    fn clear_all(&mut self) -> Result<()> {
+        match self {
+            Device::Real(p) => p.clear_all(),
+            Device::Fake(f) => {
+                f.tiles = vec![None; SLOTS];
+                Ok(())
+            }
+        }
+    }
+
+    fn write_image(&mut self, target: Target, jpeg: &[u8]) -> Result<()> {
+        match self {
+            Device::Real(p) => p.write_image(target, jpeg),
+            Device::Fake(f) => {
+                f.tiles[target.slot()] = Some(jpeg.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self {
+            Device::Real(p) => p.flush(),
+            Device::Fake(f) => f.save(),
+        }
+    }
+
+    fn keep_alive(&mut self) -> Result<()> {
+        match self {
+            Device::Real(p) => p.keep_alive(),
+            Device::Fake(_) => Ok(()),
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        match self {
+            Device::Real(p) => p.shutdown(),
+            Device::Fake(_) => Ok(()),
+        }
+    }
+
+    fn read_input(&mut self, timeout: Duration) -> Result<Option<Input>> {
+        match self {
+            Device::Real(p) => p.read_input(timeout),
+            Device::Fake(_) => {
+                thread::sleep(timeout);
+                Ok(None)
+            }
+        }
+    }
+}
+
+struct FakePanel {
+    dir: PathBuf,
+    tiles: Vec<Option<Vec<u8>>>,
+}
+
+impl FakePanel {
+    /// Вся панель одной картинкой, как её видит человек.
+    fn save(&self) -> Result<()> {
+        const GAP: u32 = 8;
+        let pitch = KEY_IMAGE_SIZE + GAP;
+        let width = u32::from(COLS) * pitch + GAP + SIDE_IMAGE_SIZE + GAP;
+        let mut sheet = image::RgbImage::from_pixel(width, 3 * pitch + GAP, image::Rgb([28, 28, 32]));
+        for (slot, jpeg) in self.tiles.iter().enumerate() {
+            let Some(jpeg) = jpeg else { continue };
+            let img = crate::pages::decode_preview(jpeg)?;
+            let (x, y) = match Target::from_slot(slot) {
+                Target::Key(k) => (GAP + u32::from(k % COLS) * pitch, GAP + u32::from(k / COLS) * pitch),
+                Target::Side(t) => (GAP + u32::from(COLS) * pitch, GAP + u32::from(t) * pitch + (KEY_IMAGE_SIZE - SIDE_IMAGE_SIZE) / 2),
+            };
+            image::imageops::replace(&mut sheet, &img, i64::from(x), i64::from(y));
+        }
+        // Через временный файл: смотрящий не увидит половину картинки.
+        let tmp = self.dir.join("panel.tmp.png");
+        sheet.save(&tmp)?;
+        std::fs::rename(tmp, self.dir.join("panel.png"))?;
+        Ok(())
     }
 }

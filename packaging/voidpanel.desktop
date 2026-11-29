@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VoidPanel
+GenericName=Стрим-панель
+Comment=Кнопки, тема, сон и скрипты стрим-панели Mad Dog GK150K
+Exec=voidpanel gui
+Icon=voidpanel
+Terminal=false
+Categories=Settings;HardwareSettings;

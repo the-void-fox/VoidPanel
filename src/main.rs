@@ -6,6 +6,7 @@ mod gui;
 mod media;
 mod pages;
 mod panel;
+mod script;
 mod text;
 mod watch;
 mod widgets;
@@ -52,6 +53,8 @@ enum Cmd {
     Sleep,
     /// Разбудить панель
     Wake,
+    /// Как будто нажали кнопку (0–14): проверить скрипты и команды без панели
+    Press { key: u8 },
     /// Редактор: страницы, кнопки, тема и сон — с живым превью
     #[cfg(feature = "gui")]
     Gui,
@@ -75,6 +78,7 @@ fn main() -> Result<()> {
         Cmd::Reload => remote("reload"),
         Cmd::Sleep => remote("sleep"),
         Cmd::Wake => remote("wake"),
+        Cmd::Press { key } => remote(&format!("press {key}")),
         Cmd::Preview { output } => preview(&source(), output),
         #[cfg(feature = "gui")]
         Cmd::Gui => gui::run(source()),

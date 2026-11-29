@@ -47,6 +47,7 @@ in
           sleep = { page = "sleep"; after = 300; };
           page.main.key."0" = { text = "Терминал"; command = "ghostty"; };
           page.sleep.span = [ { keys = [ 6 7 8 ]; text = "≽^ •⩊• ^≼"; } ];
+          scripts = [ ./cat.rhai ];  # скрипты на Rhai — попадут в /nix/store
         }
       '';
     };

@@ -86,6 +86,15 @@ impl Target {
     }
 }
 
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Target::Key(k) => write!(f, "кнопка {k}"),
+            Target::Side(t) => write!(f, "плитка экранчика {t}"),
+        }
+    }
+}
+
 /// Событие от панели. Прошивка шлёт только нажатие, без отпускания.
 #[derive(Debug, Clone, Copy)]
 pub enum Input {
